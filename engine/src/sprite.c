@@ -400,6 +400,7 @@ static bool load_sheet(sprite_set *this, const scene_sheet *sheet, char *error,
     image->width = width;
     image->height = height;
     image->transparent = transparent[cel];
+    image->opaque = memchr(pixels, image->transparent, cel_bytes) == NULL;
     image->pixels = pixels;
   }
 

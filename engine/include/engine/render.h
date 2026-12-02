@@ -17,6 +17,7 @@ typedef struct {
   uint32_t clear_us;
   uint32_t sprites_us;
   uint32_t decodes;
+  unsigned sprites_drawn;
 } render_stats;
 
 void render_last_stats(render_stats *stats);

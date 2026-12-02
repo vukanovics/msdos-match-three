@@ -18,6 +18,32 @@ typedef char page_size_must_be_a_multiple_of_256[(PAGE_SIZE % 256 == 0) ? 1 : -1
 // Bytes per scanline in one plane.
 #define ROW_BYTES (SCREEN_WIDTH / 4)
 
+// Eight-pixel cells align with VGA plane bytes and bound dirty bookkeeping.
+#define DAMAGE_SHIFT 3
+#define DAMAGE_SIZE (1 << DAMAGE_SHIFT)
+#define DAMAGE_COLUMNS (SCREEN_WIDTH / DAMAGE_SIZE)
+#define DAMAGE_ROWS (SCREEN_HEIGHT / DAMAGE_SIZE)
+#define DAMAGE_WORDS ((DAMAGE_COLUMNS + 31) / 32)
+
+typedef struct {
+  uint32_t row[DAMAGE_ROWS][DAMAGE_WORDS];
+} damage_map;
+
+typedef struct {
+  int16_t x, y;
+  int16_t cel;  // -1 for hidden or offscreen
+  uint8_t layer;
+} draw_item;
+
+typedef struct {
+  bool initialized;
+  draw_item item[SCENE_MAX_ENTITIES];
+  damage_map particles;
+} page_state;
+
+static page_state pages[2];
+static draw_item current[SCENE_MAX_ENTITIES];
+
 static render_stats last_stats;
 
 void render_last_stats(render_stats *stats) { *stats = last_stats; }
@@ -35,6 +61,7 @@ bool render_init(const scene *scene, const sprite_set *source, char *error,
     return false;
   }
 
+  memset(pages, 0, sizeof(pages));
   set_palette(source->palette, 256);
   set_gc(&GC_BIT_MASK, 0xff);
   return true;
@@ -44,6 +71,79 @@ bool render_init(const scene *scene, const sprite_set *source, char *error,
 static void clear_page(uint8_t *vram, size_t base, uint8_t colour) {
   set_sc(&SC_MAP_MASK, 0x0f);
   memset(vram + base, colour, PAGE_SIZE);
+}
+
+// Set or test all damage cells touched by a clipped screen rectangle.
+static bool damage_rect(damage_map *map, int x, int y, int width, int height,
+                        bool mark) {
+  int right = x + width;
+  int bottom = y + height;
+  if (right <= 0 || bottom <= 0 || x >= SCREEN_WIDTH || y >= SCREEN_HEIGHT) {
+    return false;
+  }
+  int first = (x < 0 ? 0 : x) >> DAMAGE_SHIFT;
+  int last = ((right > SCREEN_WIDTH ? SCREEN_WIDTH : right) - 1) >> DAMAGE_SHIFT;
+  int top = (y < 0 ? 0 : y) >> DAMAGE_SHIFT;
+  int end = ((bottom > SCREEN_HEIGHT ? SCREEN_HEIGHT : bottom) - 1) >> DAMAGE_SHIFT;
+  for (int word = first >> 5; word <= last >> 5; word++) {
+    unsigned low = word == (first >> 5) ? (first & 31) : 0;
+    unsigned high = word == (last >> 5) ? (last & 31) : 31;
+    uint32_t mask = (UINT32_MAX << low) & (UINT32_MAX >> (31 - high));
+    for (int row = top; row <= end; row++) {
+      if (mark) {
+        map->row[row][word] |= mask;
+      } else if (map->row[row][word] & mask) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool damage_sprite(damage_map *map, const sprite_set *source,
+                          draw_item item, bool mark) {
+  if (item.cel < 0) {
+    return false;
+  }
+  const sprite_image *image = &source->image[item.cel];
+  return damage_rect(map, item.x, item.y, image->width, image->height, mark);
+}
+
+static bool dirty_cell(const damage_map *map, int row, int column) {
+  return (map->row[row][column >> 5] & (1u << (column & 31))) != 0;
+}
+
+static void clear_damage(uint8_t *vram, const damage_map *map, uint8_t colour) {
+  bool mask_set = false;
+  for (int row = 0; row < DAMAGE_ROWS; row++) {
+    uint32_t dirty = 0;
+    for (int word = 0; word < DAMAGE_WORDS; word++) {
+      dirty |= map->row[row][word];
+    }
+    if (!dirty) {
+      continue;
+    }
+    if (!mask_set) {
+      set_sc(&SC_MAP_MASK, 0x0f);
+      mask_set = true;
+    }
+    for (int column = 0; column < DAMAGE_COLUMNS;) {
+      if (!dirty_cell(map, row, column)) {
+        column++;
+        continue;
+      }
+      int first = column++;
+      while (column < DAMAGE_COLUMNS && dirty_cell(map, row, column)) {
+        column++;
+      }
+      uint8_t *line = vram + row * DAMAGE_SIZE * ROW_BYTES
+                      + first * (DAMAGE_SIZE / 4);
+      for (int y = 0; y < DAMAGE_SIZE; y++) {
+        memset(line, colour, (column - first) * (DAMAGE_SIZE / 4));
+        line += ROW_BYTES;
+      }
+    }
+  }
 }
 
 // Mode X writes are gated by the sequencer map mask, and changing that mask is
@@ -159,12 +259,23 @@ static void blit(const sprite_cel *cel, int x, int y, size_t page_base) {
       uint8_t *to = vram + page_base +
                     (size_t)(y + band_first) * ROW_BYTES +
                     (size_t)(column + first);
-      for (int row = band_first; row <= band_last; row++) {
-        for (int i = 0; i < count; i++) {
-          to[i] = from[i];
+      if (count == 6) {
+        // Six plane bytes cover a 24-pixel row. On x86 these compile to a
+        // dword and a word store, including at unaligned VGA addresses.
+        for (int row = band_first; row <= band_last; row++) {
+          __builtin_memcpy(to, from, 4);
+          __builtin_memcpy(to + 4, from + 4, 2);
+          from += stride;
+          to += ROW_BYTES;
         }
-        from += stride;
-        to += ROW_BYTES;
+      } else {
+        for (int row = band_first; row <= band_last; row++) {
+          for (int i = 0; i < count; i++) {
+            to[i] = from[i];
+          }
+          from += stride;
+          to += ROW_BYTES;
+        }
       }
     }
 
@@ -182,38 +293,58 @@ static void blit(const sprite_cel *cel, int x, int y, size_t page_base) {
 // free, which is what keeps the within-layer ordering the same every frame.
 static int order[SCENE_MAX_ENTITIES];
 
-static int build_draw_order(const scene *scene, const world_state *state) {
-  int counts[SCENE_MAX_LAYERS + 1];
-  for (int layer = 0; layer <= SCENE_MAX_LAYERS; layer++) {
-    counts[layer] = 0;
-  }
-  for (int entity = 0; entity < scene->entity_count; entity++) {
-    int layer = state->slot[entity * ENTITY_STRIDE + ENTITY_LAYER];
-    if (layer < 0) {
-      layer = 0;
-    } else if (layer >= SCENE_MAX_LAYERS) {
-      layer = SCENE_MAX_LAYERS - 1;
-    }
-    counts[layer + 1]++;
-  }
-  for (int layer = 0; layer < SCENE_MAX_LAYERS; layer++) {
-    counts[layer + 1] += counts[layer];
+static draw_item sprite_item(const sprite_set *source, const int32_t *slots) {
+  draw_item item = {.cel = -1};
+  int handle = slots[ENTITY_ANIMATION];
+  if (!(slots[ENTITY_FLAGS] & ENTITY_VISIBLE) ||
+      handle < 0 || handle >= source->anim_count) {
+    return item;
   }
 
-  int next[SCENE_MAX_LAYERS];
-  for (int layer = 0; layer < SCENE_MAX_LAYERS; layer++) {
-    next[layer] = counts[layer];
+  const sprite_anim *animation = &source->anim[handle];
+  int frame = slots[ENTITY_FRAME];
+  if (frame < 0) {
+    frame = 0;
+  } else if (frame >= animation->frames) {
+    frame = animation->frames - 1;
   }
-  for (int entity = 0; entity < scene->entity_count; entity++) {
-    int layer = state->slot[entity * ENTITY_STRIDE + ENTITY_LAYER];
-    if (layer < 0) {
-      layer = 0;
-    } else if (layer >= SCENE_MAX_LAYERS) {
-      layer = SCENE_MAX_LAYERS - 1;
+  int cel = animation->first_cel + frame;
+  const sprite_image *image = &source->image[cel];
+  int x = slots[ENTITY_X] >> ENTITY_FIXED_SHIFT;
+  int y = slots[ENTITY_Y] >> ENTITY_FIXED_SHIFT;
+  if (x <= -image->width || x >= SCREEN_WIDTH ||
+      y <= -image->height || y >= SCREEN_HEIGHT) {
+    return item;
+  }
+
+  int layer = slots[ENTITY_LAYER];
+  if (layer < 0) {
+    layer = 0;
+  } else if (layer >= SCENE_MAX_LAYERS) {
+    layer = SCENE_MAX_LAYERS - 1;
+  }
+  return (draw_item){.x = x, .y = y, .cel = cel, .layer = layer};
+}
+
+static int build_draw_order(int entity_count) {
+  int offsets[SCENE_MAX_LAYERS] = {0};
+  for (int entity = 0; entity < entity_count; entity++) {
+    if (current[entity].cel >= 0) {
+      offsets[current[entity].layer]++;
     }
-    order[next[layer]++] = entity;
   }
-  return scene->entity_count;
+  int total = 0;
+  for (int layer = 0; layer < SCENE_MAX_LAYERS; layer++) {
+    int count = offsets[layer];
+    offsets[layer] = total;
+    total += count;
+  }
+  for (int entity = 0; entity < entity_count; entity++) {
+    if (current[entity].cel >= 0) {
+      order[offsets[current[entity].layer]++] = entity;
+    }
+  }
+  return total;
 }
 
 // Batch the overlay by plane so even a full pool needs only four VGA mask writes.
@@ -254,52 +385,84 @@ static void draw_particles(uint8_t *vram, const particle_system *particles) {
   }
 }
 
+static bool covers_old_sprite(const sprite_set *source, draw_item item,
+                              draw_item old) {
+  if (item.cel < 0 || old.cel < 0 || item.x != old.x || item.y != old.y) {
+    return false;
+  }
+  const sprite_image *image = &source->image[item.cel];
+  const sprite_image *previous = &source->image[old.cel];
+  return image->opaque && image->width >= previous->width &&
+         image->height >= previous->height;
+}
+
 void render_frame(const scene *scene, sprite_set *source,
                   const world_state *state, const particle_system *particles,
                   size_t page_base) {
   uint8_t *vram = video_memory();
   uint32_t start = clock_us();
+  page_state *previous = &pages[page_base / PAGE_SIZE];
+  damage_map erase = previous->particles;
+  damage_map damage = erase;
 
-  set_draw_page(page_base);
-  clear_page(vram, page_base, scene->background);
+  for (int entity = 0; entity < scene->entity_count; entity++) {
+    draw_item item = sprite_item(source, &state->slot[entity * ENTITY_STRIDE]);
+    current[entity] = item;
+    if (previous->initialized) {
+      draw_item old = previous->item[entity];
+      if (old.cel != item.cel || old.x != item.x || old.y != item.y ||
+          old.layer != item.layer) {
+        if (!covers_old_sprite(source, item, old)) {
+          damage_sprite(&erase, source, old, true);
+          damage_sprite(&damage, source, old, true);
+        }
+        damage_sprite(&damage, source, item, true);
+      }
+    }
+    previous->item[entity] = item;
+  }
+
+  if (previous->initialized) {
+    clear_damage(vram + page_base, &erase, scene->background);
+  } else {
+    clear_page(vram, page_base, scene->background);
+  }
   uint32_t after_clear = clock_us();
 
-  int drawn = build_draw_order(scene, state);
+  bool decode_failed = false;
+  int drawn = build_draw_order(scene->entity_count);
+  last_stats.sprites_drawn = 0;
   for (int at = 0; at < drawn; at++) {
-    const int32_t *slots = &state->slot[order[at] * ENTITY_STRIDE];
-    if (!(slots[ENTITY_FLAGS] & ENTITY_VISIBLE)) {
+    draw_item item = current[order[at]];
+    if (previous->initialized && !damage_sprite(&damage, source, item, false)) {
       continue;
     }
-    int handle = slots[ENTITY_ANIMATION];
-    if (handle < 0 || handle >= source->anim_count) {
-      continue;
+    const sprite_cel *decoded = sprite_cel_at(source, item.cel, item.x & 3);
+    if (decoded) {
+      blit(decoded, item.x, item.y, page_base);
+      last_stats.sprites_drawn++;
+      // This whole sprite was redrawn. Its higher neighbours must now
+      // repaint any overlap, even outside the damage that started the draw.
+      if (previous->initialized) {
+        damage_sprite(&damage, source, item, true);
+      }
+    } else {
+      // A transient decode failure must be retried on the next use of the page.
+      decode_failed = true;
     }
-
-    // The world says which cel to show; the engine has already stepped it. A
-    // cel number out of range would only come from a program writing the slot
-    // itself, so clamp rather than let the blitter read past the run.
-    const sprite_anim *anim = &source->anim[handle];
-    int frame = slots[ENTITY_FRAME];
-    if (frame < 0) {
-      frame = 0;
-    } else if (frame >= anim->frames) {
-      frame = anim->frames - 1;
-    }
-    int cel = anim->first_cel + frame;
-
-    int x = slots[ENTITY_X] >> ENTITY_FIXED_SHIFT;
-    int y = slots[ENTITY_Y] >> ENTITY_FIXED_SHIFT;
-    const sprite_cel *decoded = sprite_cel_at(source, cel, x & 3);
-    if (!decoded) {
-      continue;
-    }
-    blit(decoded, x, y, page_base);
   }
+
   draw_particles(vram + page_base, particles);
-  uint32_t after_sprites = clock_us();
+  memset(&previous->particles, 0, sizeof(previous->particles));
+  for (unsigned i = 0; i < particles->count; i++) {
+    const particle *item = &particles->items[i];
+    damage_rect(&previous->particles, item->x >> PARTICLE_SUBPIXEL_SHIFT,
+                item->y >> PARTICLE_SUBPIXEL_SHIFT, item->size, item->size, true);
+  }
+  previous->initialized = !decode_failed;
 
   last_stats.clear_us = after_clear - start;
-  last_stats.sprites_us = after_sprites - after_clear;
+  last_stats.sprites_us = clock_us() - after_clear;
   last_stats.decodes = source->decodes;
   source->decodes = 0;
 }

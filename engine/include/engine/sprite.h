@@ -66,6 +66,7 @@ typedef struct {
   int width;
   int height;
   uint8_t transparent;
+  bool opaque;
   uint8_t *pixels; // width * height, owned
 } sprite_image;
 

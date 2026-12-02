@@ -12,10 +12,8 @@
 /// back has to reproduce every checksum; that is what "the same input gives the
 /// same frames" means, and it is checkable rather than aspirational.
 ///
-/// This only works because the engine advances the world by exactly one tick
-/// per displayed frame. If the tick rate were derived from the clock, the
-/// number of ticks per frame would depend on how fast the host happened to be,
-/// and frame N would not mean anything in particular.
+/// Frame numbers in the file identify simulation ticks. Rendering can skip
+/// intermediate states while playback still checks every tick.
 ///
 #define DEMO_MAX_FRAMES 20000
 #define DEMO_MAX_KEYS 1024

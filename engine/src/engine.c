@@ -1,6 +1,7 @@
 #include "engine/engine.h"
 
 #include <conio.h>
+#include <dpmi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/nearptr.h>
@@ -21,7 +22,8 @@
 // longer displayed and is safe to draw. The panel starts out as 2 not 3
 // deliberately: three pages would allow an unpaced flip but cost 19,200 bytes
 // per plane of the sprite space.
-#define PAGE_COUNT 2
+#define TICK_US 16667u
+#define MAX_CATCHUP_TICKS 8
 
 // Keys the engine reserves for itself. Everything else is passed to the
 // behaviour program as a BIOS key code.
@@ -218,123 +220,133 @@ int engine_main(const char *scene_path, const char *behaviour_path,
   render_frame(&description, sprites, &state, &particles, render_page_size());
   set_display_start(render_page_size());
 
+  // Demo frame numbers refer to simulation ticks, regardless of how many
+  // times the display refreshes between them.
   uint32_t frame = 0;
+  uint32_t presented_frames = 0;
+  uint32_t next_report = 300;
+  uint32_t next_tick = clock_us();
   int running = 1;
 
-  // Exactly one tick per displayed frame, with input applied at the start of
-  // the frame it belongs to. That is what makes frame N mean the same thing on
-  // every run: with a clock-derived tick rate, the number of ticks per frame
-  // would depend on how fast the host happened to be, and a recording could not
-  // be replayed. The cost is that a frame which overruns slows the world down
-  // instead of catching up.
   while (running && (mode != DEMO_PLAY || frame < the_demo.frames)) {
     uint32_t frame_start = clock_us();
-    uint8_t keys[DEMO_KEYS_PER_FRAME];
-    int key_count = 0;
-    particles_advance(&particles);
-
-    // Step the cels before anything reads the world, so the tick, the demo hash
-    // and the frame that is drawn all describe the same instant.
-    if (!behaviour_faulted) {
-      advance_animations(&description, &state, &behaviour);
+    if ((int32_t)(frame_start - next_tick) < 0) {
+      __dpmi_yield();
+      continue;
     }
 
-    if (the_demo.mode == DEMO_PLAY) {
-      // Only the engine's own keys come from the keyboard during playback.
-      if (kbhit()) {
-        int key = getch();
-        if (key == 0) {
-          (void)getch();
-        } else if (key == KEY_ESCAPE) {
-          running = 0;
-        }
-      }
-      key_count = demo_keys_at(&the_demo, frame, keys, DEMO_KEYS_PER_FRAME);
-    } else {
-      while (key_count < DEMO_KEYS_PER_FRAME && kbhit()) {
-        int key = getch();
-        if (key == 0) {
-          int extended = getch();
-          if (extended == KEY_F1) {
-            // Inspection hook: dump the world and timings for the host tools.
-            diag_state(&description, &state);
-            diag_timings();
-          } else if (extended == KEY_F2) {
-            probe_display();
-          } else {
-            keys[key_count++] = (uint8_t)extended;
-          }
-        } else if (key == KEY_ESCAPE) {
-          running = 0;
-        } else {
-          keys[key_count++] = (uint8_t)key;
-        }
-      }
-    }
+    unsigned ticks = 0;
+    uint32_t now = frame_start;
+    do {
+      uint8_t keys[DEMO_KEYS_PER_FRAME];
+      int key_count = 0;
+      particles_advance(&particles);
 
-    for (int i = 0; i < key_count; i++) {
-      if (the_demo.mode == DEMO_RECORD) {
-        demo_record_key(&the_demo, frame, keys[i]);
-      }
+      // Advance animations before handling input and behaviour.
       if (!behaviour_faulted) {
-        if (report_fault(vm_key(&behaviour, keys[i]), &behaviour, "key")) {
-          log_state(&behaviour, &state, &description, "key");
+        advance_animations(&description, &state, &behaviour);
+      }
+
+      if (the_demo.mode == DEMO_PLAY) {
+        // Only the engine's own keys come from the keyboard during playback.
+        if (kbhit()) {
+          int key = getch();
+          if (key == 0) {
+            (void)getch();
+          } else if (key == KEY_ESCAPE) {
+            running = 0;
+          }
+        }
+        key_count = demo_keys_at(&the_demo, frame, keys, DEMO_KEYS_PER_FRAME);
+      } else {
+        while (key_count < DEMO_KEYS_PER_FRAME && kbhit()) {
+          int key = getch();
+          if (key == 0) {
+            int extended = getch();
+            if (extended == KEY_F1) {
+              // Inspection hook: dump the world and timings for the host tools.
+              diag_state(&description, &state);
+              diag_timings();
+            } else if (extended == KEY_F2) {
+              probe_display();
+            } else {
+              keys[key_count++] = (uint8_t)extended;
+            }
+          } else if (key == KEY_ESCAPE) {
+            running = 0;
+          } else {
+            keys[key_count++] = (uint8_t)key;
+          }
         }
       }
-    }
 
-    uint32_t tick_start = clock_us();
-    if (!behaviour_faulted) {
-      report_fault(vm_tick(&behaviour), &behaviour, "tick");
-    }
-    uint32_t tick_us = clock_us() - tick_start;
-
-    // Only a demo needs a checksum per frame; hashing the world costs a fifth
-    // of a millisecond and running without one is the normal case.
-    if (the_demo.mode != DEMO_OFF) {
-      uint32_t hash = state_checksum(&state, scene_slot_count(&description));
-      if (the_demo.mode == DEMO_RECORD) {
-        demo_record_hash(&the_demo, frame, hash);
-      } else {
-        demo_check_hash(&the_demo, frame, hash);
+      for (int i = 0; i < key_count; i++) {
+        if (the_demo.mode == DEMO_RECORD) {
+          demo_record_key(&the_demo, frame, keys[i]);
+        }
+        if (!behaviour_faulted) {
+          if (report_fault(vm_key(&behaviour, keys[i]), &behaviour, "key")) {
+            log_state(&behaviour, &state, &description, "key");
+          }
+        }
       }
-    }
 
-    uint32_t render_start = clock_us();
+      if (!behaviour_faulted) {
+        report_fault(vm_tick(&behaviour), &behaviour, "tick");
+      }
+
+      // Only a demo needs a checksum per frame; hashing the world costs a fifth
+      // of a millisecond and running without one is the normal case.
+      if (the_demo.mode != DEMO_OFF) {
+        uint32_t hash = state_checksum(&state, scene_slot_count(&description));
+        if (the_demo.mode == DEMO_RECORD) {
+          demo_record_hash(&the_demo, frame, hash);
+        } else {
+          demo_check_hash(&the_demo, frame, hash);
+        }
+      }
+      frame++;
+      ticks++;
+      next_tick += TICK_US;
+      now = clock_us();
+    } while (running && ticks < MAX_CATCHUP_TICKS &&
+             (mode != DEMO_PLAY || frame < the_demo.frames) &&
+             (int32_t)(now - next_tick) >= 0);
+
+    // A long pause must not leave input and rendering catching up forever.
+    // Keep every simulation tick that ran, and rebase the wall-clock deadline.
+    if (ticks == MAX_CATCHUP_TICKS && (int32_t)(now - next_tick) >= 0) {
+      next_tick = now;
+    }
+    uint32_t tick_us = now - frame_start;
     size_t page = page_index * render_page_size();
     render_frame(&description, sprites, &state, &particles, page);
-    uint32_t draw_us = clock_us() - render_start;
+    uint32_t draw_us = clock_us() - now;
 
     set_display_start(page);
-    page_index = (page_index + 1) % PAGE_COUNT;
+    page_index ^= 1;
     uint32_t presented = clock_us();
     uint32_t frame_us = presented - frame_start;
-    diag_frame(frame, draw_us, frame_us, presented);
+    diag_frame(presented_frames++, draw_us, frame_us, presented);
 
-    frame++;
-    // Writing the log reopens the file, which is a millisecond or more and lands
-    // as a dropped frame. Once every five seconds is enough to watch the rate;
-    // the running min/max above still sees every frame.
-    if (frame % 300 == 0) {
+    if (frame >= next_report) {
+      next_report += 300;
       render_stats stats;
       render_last_stats(&stats);
 
-      char line[192];
+      char line[220];
       snprintf(line, sizeof(line),
-               "frame %lu draw_us %lu clear_us %lu sprites_us %lu decodes %lu "
-               "flip_us %lu tick_us %lu frame_us %lu pit %u clock_us %lu",
-               (unsigned long)frame, (unsigned long)draw_us,
-               (unsigned long)stats.clear_us, (unsigned long)stats.sprites_us,
+               "tick %lu presented %lu draw_us %lu clear_us %lu sprites_us %lu "
+               "sprites %u decodes %lu flip_us %lu ticks_us %lu frame_us %lu clock_us %lu",
+               (unsigned long)frame, (unsigned long)presented_frames,
+               (unsigned long)draw_us, (unsigned long)stats.clear_us,
+               (unsigned long)stats.sprites_us, stats.sprites_drawn,
                (unsigned long)stats.decodes,
-               (unsigned long)(presented - render_start - draw_us),
+               (unsigned long)(presented - now - draw_us),
                (unsigned long)tick_us, (unsigned long)frame_us,
-               (unsigned)clock_raw_counter(), (unsigned long)clock_us());
+               (unsigned long)presented);
       diag_line(line);
     }
-
-    // Pace is supplied by the flip: it returns at the retrace that latches the
-    // new page, so the loop runs at the display refresh rate while drawing fits
-    // inside one refresh period, and simply free runs when it does not.
   }
 
   diag_state(&description, &state);
