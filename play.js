@@ -11,6 +11,6 @@ if (typeof window.Dos !== "function") {
     theme: "dark",
     imageRendering: "pixelated",
     renderAspect: "4/3",
-    autoSave: false,
+    autoSave: true,
   });
 }
